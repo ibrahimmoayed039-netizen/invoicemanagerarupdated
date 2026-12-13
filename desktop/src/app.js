@@ -6,6 +6,7 @@
 const STATE = {
   view: 'dashboard',
   settings: null,
+  user: null, // المستخدم الحالي { id, username, role }
   customersCache: [],
 };
 
@@ -239,9 +240,10 @@ document.querySelectorAll('.nav-item').forEach((btn) => {
 
 // ---------------- لوحة التحكم ----------------
 async function renderDashboard(area) {
-  const [summary, history] = await Promise.all([
+  const [summary, history, overdue] = await Promise.all([
     window.api.dashboard.summary(),
     window.api.history.get(),
+    refreshOverdueBadge(),
   ]);
   area.innerHTML = '';
 
@@ -251,6 +253,7 @@ async function renderDashboard(area) {
     statCard('المبيعات (دولار)', formatMoney(summary.totalSalesUsd, 'USD'), ''),
     statCard('الباقي من العملاء (دينار)', formatMoney(summary.totalTheyOweUs, 'IQD'), 'owed-us'),
     statCard('الباقي من العملاء (دولار)', formatMoney(summary.totalTheyOweUsUsd, 'USD'), 'owed-us'),
+    statCard('متأخرون عن موعد الدفع', overdue.length, overdue.length ? 'owed-us' : ''),
   ]);
   area.appendChild(grid);
 
@@ -920,6 +923,17 @@ function openInvoiceForm(type, existing, presetCustomerId, onDone) {
   const dateInput = el('input', { class: 'input', type: 'date', 'data-field': 'date', value: existing ? existing.date.slice(0, 10) : todayInputValue() });
   grid.appendChild(el('div', { class: 'field' }, [el('label', {}, ['التاريخ']), dateInput]));
 
+  // موعد الدفع (فواتير البيع فقط) — اختياري، وإلا تُستخدم مهلة الدفع الافتراضية من الإعدادات
+  const dueInput = el('input', { class: 'input', type: 'date', value: existing && existing.dueDate ? existing.dueDate.slice(0, 10) : '' });
+  if (type === 'sale') {
+    const term = Number(STATE.settings && STATE.settings.paymentTermDays) || 0;
+    grid.appendChild(el('div', { class: 'field' }, [
+      el('label', {}, ['موعد الدفع (اختياري)']),
+      dueInput,
+      el('div', { class: 'field-hint' }, [term > 0 ? 'إذا تُرك فارغاً: ' + term + ' يوماً من تاريخ الفاتورة.' : 'إذا تُرك فارغاً: لا يوجد موعد تلقائي.']),
+    ]));
+  }
+
   // عملة الفاتورة: حساب دينار وحساب دولار مستقلان تماماً، لا تحويل بينهما إطلاقاً
   const currencySelect = el('select', { class: 'input' }, [
     el('option', { value: 'IQD' }, ['دينار (' + ((STATE.settings && STATE.settings.currency) || 'دينار') + ')']),
@@ -970,6 +984,7 @@ function openInvoiceForm(type, existing, presetCustomerId, onDone) {
       const data = {
         customerId: custSelect.value,
         date: dateInputToISONow(dateInput.value),
+        dueDate: type === 'sale' ? dueInput.value : '',
         currency: currencySelect.value === 'USD' ? 'USD' : 'IQD',
         amount,
         discount: numVal(discountInput),
@@ -1039,8 +1054,89 @@ async function openPaymentForm(type, invoice, onDone) {
 }
 
 // ---------------- تسديد العملاء ----------------
+// ---------------- تذكير المتأخرين عن موعد الدفع ----------------
+function buildOverdueReminderMessage(entry) {
+  const companyName = (STATE.settings && STATE.settings.companyName) || '';
+  const lines = [];
+  lines.push('تذكير بموعد السداد' + (companyName ? ' — ' + companyName : ''));
+  lines.push('السيد/ة ' + (entry.customerName || '') + ' المحترم/ة،');
+  lines.push('نودّ تذكيركم بأن الفواتير التالية تجاوزت موعد السداد:');
+  lines.push('');
+  entry.invoices.forEach((inv) => {
+    lines.push('• فاتورة ' + inv.number + ': المتبقي ' + formatMoney(inv.remaining, inv.currency) +
+      ' (موعدها ' + inv.dueDate + '، متأخرة ' + inv.daysLate + ' يوم)');
+  });
+  lines.push('');
+  if (entry.totalIqd > 0.001) lines.push('إجمالي المتأخر بالدينار: ' + formatMoney(entry.totalIqd, 'IQD'));
+  if (entry.totalUsd > 0.001) lines.push('إجمالي المتأخر بالدولار: ' + formatMoney(entry.totalUsd, 'USD'));
+  lines.push('');
+  lines.push('نرجو التفضل بتسديد المبلغ في أقرب وقت. شكراً لتعاملكم معنا.');
+  return lines.join('\n');
+}
+
+async function sendOverdueReminderViaWhatsapp(entry) {
+  const phone = normalizeIraqPhoneForWhatsapp(entry.phone);
+  if (!phone) { toast('لا يوجد رقم هاتف صحيح مسجّل لهذا العميل', true); return; }
+  const url = 'https://wa.me/' + phone + '?text=' + encodeURIComponent(buildOverdueReminderMessage(entry));
+  await window.api.system.openExternal(url);
+}
+
+function overdueTable(list) {
+  const wrap = el('div', { class: 'table-wrap' });
+  const table = el('table', {}, [el('thead', {}, [el('tr', {}, [
+    el('th', {}, ['العميل']), el('th', {}, ['الفواتير المتأخرة']), el('th', {}, ['المبلغ المتأخر']),
+    el('th', {}, ['أقصى تأخير']), el('th', {}, ['إجراءات']),
+  ])])]);
+  const tbody = el('tbody');
+  list.forEach((d) => {
+    const amounts = [];
+    if (d.totalIqd > 0.001) amounts.push(formatMoney(d.totalIqd, 'IQD'));
+    if (d.totalUsd > 0.001) amounts.push(formatMoney(d.totalUsd, 'USD'));
+    tbody.appendChild(el('tr', {}, [
+      el('td', {}, [d.customerName]),
+      el('td', {}, [d.invoices.map((i) => i.number).join('، ')]),
+      el('td', { class: 'num' }, [el('span', { class: 'amt-us' }, [amounts.join(' + ')])]),
+      el('td', {}, [d.maxDaysLate + ' يوم']),
+      el('td', {}, [rowActions([
+        ['📲 تذكير واتساب', () => sendOverdueReminderViaWhatsapp(d)],
+        ['تسديد', () => quickSettleForCustomer(d.customerId, () => navigate('dues'))],
+        ['عرض الملف', () => openCustomerProfile(d.customerId)],
+      ])]),
+    ]));
+  });
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  return wrap;
+}
+
+// شارة عدد المتأخرين على زر "تسديد العملاء" في الشريط الجانبي
+async function refreshOverdueBadge() {
+  const list = await window.api.dues.overdue();
+  const btn = document.querySelector('.nav-item[data-view="dues"]');
+  if (!btn) return list;
+  let badge = btn.querySelector('.nav-badge');
+  if (!list.length) { if (badge) badge.remove(); return list; }
+  if (!badge) { badge = el('span', { class: 'nav-badge' }); btn.appendChild(badge); }
+  badge.textContent = String(list.length);
+  return list;
+}
+
+// نافذة تذكير تظهر بعد تسجيل الدخول إذا وُجد متأخرون
+function showOverdueStartupReminder(list) {
+  if (!list.length) return;
+  const body = el('div', {}, [
+    el('div', { style: 'margin-bottom:10px' }, ['يوجد ' + list.length + ' عميل متأخرون عن موعد الدفع:']),
+    overdueTable(list.slice(0, 8)),
+  ]);
+  if (list.length > 8) body.appendChild(el('div', { class: 'field-hint' }, ['… وغيرهم، التفاصيل الكاملة في صفحة تسديد العملاء.']));
+  openModal('⏰ تذكير: دفعات متأخرة', body, [
+    el('button', { class: 'btn btn-primary', onclick: () => { closeModal(); navigate('dues'); } }, ['فتح صفحة التسديد']),
+    el('button', { class: 'btn btn-ghost', onclick: closeModal }, ['لاحقاً']),
+  ], true);
+}
+
 async function renderDues(area) {
-  const [dues, customers] = await Promise.all([window.api.dues.summary(), window.api.customers.list()]);
+  const [dues, customers, overdue] = await Promise.all([window.api.dues.summary(), window.api.customers.list(), refreshOverdueBadge()]);
   STATE.customersCache = customers;
   area.innerHTML = '';
   const custById = {};
@@ -1052,6 +1148,11 @@ async function renderDues(area) {
   if (owedIqd.length === 0 && owedUsd.length === 0) {
     area.appendChild(emptyState('لا توجد مبالغ مستحقة على العملاء', 'جميع العملاء مسددون بالكامل.'));
     return;
+  }
+
+  if (overdue.length) {
+    area.appendChild(el('div', { class: 'section-title overdue-title' }, ['⏰ متأخرون عن موعد الدفع (' + overdue.length + ')']));
+    area.appendChild(overdueTable(overdue));
   }
 
   function duesTable(list, amountKey, currency) {
@@ -1271,6 +1372,7 @@ async function renderSettings(area) {
     'د.ع', 'دينار', 'ريال', 'دولار', 'جنيه', 'درهم'
   ].map((c) => el('option', { value: c, selected: settings.currency === c ? 'selected' : undefined }, [c === 'د.ع' ? 'دينار عراقي (د.ع)' : c])));
   body.appendChild(el('div', { class: 'field' }, [el('label', {}, ['العملة']), currencySelect]));
+  body.appendChild(field('paymentTermDays', 'مهلة الدفع الافتراضية (أيام) — 0 لإيقافها', settings.paymentTermDays === undefined ? 30 : settings.paymentTermDays, 'number'));
 
   area.appendChild(body);
   area.appendChild(el('div', { class: 'field-hint' }, ['حساب الدولار مستقل تماماً عن حساب الدينار لكل عميل — بدون أي تحويل أو سعر صرف بينهما.']));
@@ -1284,6 +1386,7 @@ async function renderSettings(area) {
   actions.appendChild(el('button', { class: 'btn btn-primary', onclick: async () => {
     const data = readFields(body, ['companyName', 'companyPhone', 'companyAddress']);
     data.currency = currencySelect.value;
+    data.paymentTermDays = Math.max(0, Math.floor(Number(readFields(body, ['paymentTermDays']).paymentTermDays) || 0));
     data.companyLogo = pendingLogo;
     STATE.settings = await window.api.settings.update(data);
     toast('تم حفظ الإعدادات');
@@ -1294,7 +1397,7 @@ async function renderSettings(area) {
     const res = await window.api.backup.export();
     if (res.ok) toast('تم حفظ النسخة الاحتياطية');
   }}, ['⭳ تصدير نسخة احتياطية (JSON)']));
-  actions.appendChild(el('button', { class: 'btn btn-ghost', onclick: async () => {
+  if (isAdmin()) actions.appendChild(el('button', { class: 'btn btn-ghost', onclick: async () => {
     const res = await window.api.backup.import();
     if (res.ok) {
       openBackupInspectModal(res);
@@ -1422,7 +1525,11 @@ async function renderSettings(area) {
   }
   area.appendChild(licenseActions);
 
-  // ---- منطقة الخطر ----
+  // ---- المستخدمون وكلمات السر ----
+  await renderUsersSection(area);
+
+  // ---- منطقة الخطر (للمدير فقط) ----
+  if (!isAdmin()) return;
   area.appendChild(el('div', { class: 'section-title' }, ['⚠ منطقة الخطر']));
   area.appendChild(el('div', { class: 'field-hint' }, [
     'يمسح جميع العملاء والفواتير والتسديدات نهائياً، ويصفّر عدّاد أرقام الفواتير. لا يمسح اسم المنشأة/الشعار/الترخيص/إعدادات النسخ الاحتياطي. يؤخذ ملف نسخة أمان تلقائي بمجلد النسخ الاحتياطي قبل المسح مباشرة (باسم يبدأ بـ before-clear-all)، لكن الأفضل تصدير نسخة احتياطية يدوية بنفسك قبل المتابعة.',
@@ -1430,6 +1537,136 @@ async function renderSettings(area) {
   const dangerActions = el('div', { class: 'toolbar', style: 'margin-top:8px' });
   dangerActions.appendChild(el('button', { class: 'btn btn-danger', onclick: () => openClearAllDataModal() }, ['🗑 مسح جميع البيانات']));
   area.appendChild(dangerActions);
+}
+
+// ---------------- المستخدمون وكلمات السر ----------------
+function isAdmin() {
+  return !!(STATE.user && STATE.user.role === 'admin');
+}
+
+function userErrorMessage(res) {
+  switch (res && res.reason) {
+    case 'username_required': return 'يرجى إدخال اسم المستخدم';
+    case 'password_short': return 'كلمة السر قصيرة (الحد الأدنى 4 أحرف)';
+    case 'username_taken': return 'اسم المستخدم مستخدم بالفعل';
+    case 'last_admin': return 'لا يمكن حذف آخر مدير';
+    case 'self_delete': return 'لا يمكنك حذف حسابك الحالي';
+    case 'wrong_current': return 'كلمة السر الحالية غير صحيحة';
+    default: return 'تعذّر تنفيذ العملية';
+  }
+}
+
+async function renderUsersSection(area) {
+  area.appendChild(el('div', { class: 'section-title' }, ['المستخدمون وكلمات السر']));
+  area.appendChild(el('div', {}, [
+    'المستخدم الحالي: ' + STATE.user.username + (isAdmin() ? ' (مدير)' : ' (مستخدم)'),
+  ]));
+
+  const bar = el('div', { class: 'toolbar', style: 'margin-top:8px' });
+  bar.appendChild(el('button', { class: 'btn btn-ghost', onclick: () => openChangeOwnPasswordModal() }, ['🔒 تغيير كلمة السر الخاصة بي']));
+  if (isAdmin()) {
+    bar.appendChild(el('button', { class: 'btn btn-primary', onclick: () => openAddUserModal() }, ['＋ إضافة مستخدم']));
+  }
+  area.appendChild(bar);
+
+  if (!isAdmin()) return;
+
+  const users = await window.api.users.list();
+  const wrap = el('div', { class: 'table-wrap', style: 'margin-top:10px' });
+  const table = el('table', {});
+  table.appendChild(el('thead', {}, [el('tr', {}, [
+    el('th', {}, ['اسم المستخدم']), el('th', {}, ['الصلاحية']), el('th', {}, ['إجراءات']),
+  ])]));
+  const tbody = el('tbody');
+  users.forEach((u) => {
+    const actions = el('td', {});
+    actions.appendChild(el('button', { class: 'btn btn-ghost btn-sm', onclick: () => openResetPasswordModal(u) }, ['تعيين كلمة سر']));
+    if (u.id !== STATE.user.id) {
+      actions.appendChild(el('button', { class: 'btn btn-danger btn-sm', style: 'margin-inline-start:6px', onclick: async () => {
+        const sure = await confirmModal('هل تريد حذف المستخدم "' + u.username + '"؟');
+        if (!sure) return;
+        const res = await window.api.users.delete(u.id);
+        if (res.ok) { toast('تم حذف المستخدم'); navigate('settings'); }
+        else toast(userErrorMessage(res), true);
+      }}, ['حذف']));
+    }
+    tbody.appendChild(el('tr', {}, [
+      el('td', {}, [u.username]),
+      el('td', {}, [u.role === 'admin' ? 'مدير' : 'مستخدم']),
+      actions,
+    ]));
+  });
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  area.appendChild(wrap);
+}
+
+function passwordInput(name, label) {
+  return el('div', { class: 'field field-full' }, [
+    el('label', {}, [label]),
+    el('input', { class: 'input', type: 'password', 'data-field': name, autocomplete: 'new-password' }),
+  ]);
+}
+
+function openAddUserModal() {
+  const roleSelect = el('select', { class: 'input', 'data-field': 'role' }, [
+    el('option', { value: 'user' }, ['مستخدم عادي']),
+    el('option', { value: 'admin' }, ['مدير (يدير المستخدمين ويمسح البيانات)']),
+  ]);
+  const body = el('div', { class: 'form-grid' }, [
+    fieldFull('username', 'اسم المستخدم', ''),
+    passwordInput('password', 'كلمة السر'),
+    passwordInput('password2', 'تأكيد كلمة السر'),
+    el('div', { class: 'field field-full' }, [el('label', {}, ['الصلاحية']), roleSelect]),
+  ]);
+  const footer = [
+    el('button', { class: 'btn btn-primary', onclick: async () => {
+      const d = readFields(body, ['username', 'password', 'password2']);
+      if (d.password !== d.password2) { toast('كلمتا السر غير متطابقتين', true); return; }
+      const res = await window.api.users.add({ username: d.username, password: d.password, role: roleSelect.value });
+      if (res.ok) { closeModal(); toast('تمت إضافة المستخدم'); navigate('settings'); }
+      else toast(userErrorMessage(res), true);
+    }}, ['حفظ']),
+    el('button', { class: 'btn btn-ghost', onclick: closeModal }, ['إلغاء']),
+  ];
+  openModal('إضافة مستخدم', body, footer);
+}
+
+function openResetPasswordModal(user) {
+  const body = el('div', { class: 'form-grid' }, [
+    passwordInput('password', 'كلمة السر الجديدة للمستخدم "' + user.username + '"'),
+    passwordInput('password2', 'تأكيد كلمة السر'),
+  ]);
+  const footer = [
+    el('button', { class: 'btn btn-primary', onclick: async () => {
+      const d = readFields(body, ['password', 'password2']);
+      if (d.password !== d.password2) { toast('كلمتا السر غير متطابقتين', true); return; }
+      const res = await window.api.users.resetPassword(user.id, d.password);
+      if (res.ok) { closeModal(); toast('تم تغيير كلمة السر'); }
+      else toast(userErrorMessage(res), true);
+    }}, ['حفظ']),
+    el('button', { class: 'btn btn-ghost', onclick: closeModal }, ['إلغاء']),
+  ];
+  openModal('تعيين كلمة سر', body, footer);
+}
+
+function openChangeOwnPasswordModal() {
+  const body = el('div', { class: 'form-grid' }, [
+    passwordInput('current', 'كلمة السر الحالية'),
+    passwordInput('password', 'كلمة السر الجديدة'),
+    passwordInput('password2', 'تأكيد كلمة السر الجديدة'),
+  ]);
+  const footer = [
+    el('button', { class: 'btn btn-primary', onclick: async () => {
+      const d = readFields(body, ['current', 'password', 'password2']);
+      if (d.password !== d.password2) { toast('كلمتا السر غير متطابقتين', true); return; }
+      const res = await window.api.users.changeOwnPassword(d.current, d.password);
+      if (res.ok) { closeModal(); toast('تم تغيير كلمة السر'); }
+      else toast(userErrorMessage(res), true);
+    }}, ['حفظ']),
+    el('button', { class: 'btn btn-ghost', onclick: closeModal }, ['إلغاء']),
+  ];
+  openModal('تغيير كلمة السر', body, footer);
 }
 
 // تأكيد مضاعف قبل مسح كل البيانات: يطلب من المستخدم كتابة كلمة "مسح" حرفياً لتفعيل زر التأكيد،
@@ -1892,8 +2129,19 @@ async function selectInvoiceResult(type, invoice) {
 
 // ---------------- التشغيل الأولي ----------------
 (async function bootstrap() {
+  const auth = await window.api.auth.getState();
+  if (!auth.user) { await window.api.auth.logout(); return; } // غير مسجّل دخول: العودة لشاشة الدخول
+  STATE.user = auth.user;
+  const footer = qs('.sidebar-footer');
+  if (footer) {
+    footer.innerHTML = '';
+    footer.appendChild(el('div', { class: 'sidebar-user' }, ['👤 ' + STATE.user.username]));
+    footer.appendChild(el('div', { style: 'margin-top:8px' }, ['نسخة 1.0.0']));
+    footer.appendChild(el('button', { class: 'btn btn-ghost btn-sm sidebar-logout', onclick: () => window.api.auth.logout() }, ['تسجيل الخروج']));
+  }
   STATE.settings = await window.api.settings.get();
   qs('#brandCompanyName').textContent = STATE.settings.companyName || 'دفتر الفواتير';
   applyBrandLogo();
-  navigate('dashboard');
+  await navigate('dashboard');
+  try { showOverdueStartupReminder(await refreshOverdueBadge()); } catch (e) { console.error(e); }
 })();

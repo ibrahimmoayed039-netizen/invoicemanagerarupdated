@@ -4,6 +4,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 let DB_PATH = null;
 let AUTO_BACKUP_DIR = null;
@@ -19,6 +20,8 @@ function defaultData() {
       companyLogo: '',
       currency: 'د.ع',
       usdExchangeRate: 0,
+      // مهلة الدفع الافتراضية بالأيام بعد تاريخ فاتورة البيع (0 = لا يوجد موعد تلقائي)
+      paymentTermDays: 30,
       saleInvoicePrefix: 'S',
       purchaseInvoicePrefix: 'P',
       saleInvoiceCounter: 0,
@@ -43,6 +46,7 @@ function defaultData() {
         lastSentDate: '', // YYYY-MM-DD — آخر يوم رُفعت فيه النسخة فعلياً، لمنع الرفع أكثر من مرة في نفس اليوم
       },
     },
+    users: [],
     customers: [],
     saleInvoices: [],
     purchaseInvoices: [],
@@ -64,6 +68,7 @@ function init(userDataPath) {
       // دمج أي حقول إعدادات جديدة أضيفت في تحديثات لاحقة دون فقدان بيانات المستخدم
       cache.settings = Object.assign(defaultData().settings, cache.settings || {});
       if (!cache.customers) cache.customers = [];
+      if (!Array.isArray(cache.users)) cache.users = [];
       // توافق مع البيانات القديمة التي لا تحتوي حقل الرصيد السابق
       cache.customers.forEach((c) => {
         if (c.openingBalance === undefined) c.openingBalance = 0;
@@ -261,6 +266,8 @@ function addInvoice(type, data) {
     currency: data.currency === 'USD' ? 'USD' : 'IQD',
     customerId: data.customerId,
     date: data.date || nowIso(),
+    // موعد الدفع (اختياري) بصيغة YYYY-MM-DD؛ إن تُرك فارغاً يُحسب من مهلة الدفع الافتراضية
+    dueDate: data.dueDate || '',
     amount,
     discount: Number(data.discount) || 0,
     total,
@@ -280,6 +287,7 @@ function updateInvoice(type, id, data) {
   if (data.amount !== undefined) inv.amount = Number(data.amount) || 0;
   if (data.discount !== undefined) inv.discount = Number(data.discount) || 0;
   if (data.date) inv.date = data.date;
+  if (data.dueDate !== undefined) inv.dueDate = data.dueDate || '';
   if (data.notes !== undefined) inv.notes = data.notes;
   if (data.customerId) inv.customerId = data.customerId;
   inv.total = computeInvoiceTotal(inv.amount, inv.discount);
@@ -394,6 +402,64 @@ function getDuesSummary() {
   );
 }
 
+// ---------- المتأخرون عن موعد الدفع ----------
+// موعد استحقاق فاتورة البيع: الموعد المحدد في الفاتورة، وإلا تاريخ الفاتورة + مهلة الدفع الافتراضية.
+// يرجع null إذا لا يوجد موعد (مهلة = 0 ولا موعد محدد).
+function startOfDay(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+function invoiceDueDay(inv) {
+  if (inv.dueDate && /^\d{4}-\d{2}-\d{2}/.test(inv.dueDate)) {
+    const [y, m, d] = inv.dueDate.slice(0, 10).split('-').map(Number);
+    return new Date(y, m - 1, d);
+  }
+  const term = Number(cache.settings.paymentTermDays) || 0;
+  if (term <= 0) return null;
+  const base = new Date(inv.date);
+  if (isNaN(base.getTime())) return null;
+  return new Date(base.getFullYear(), base.getMonth(), base.getDate() + term);
+}
+
+// فواتير البيع غير المسددة التي فات موعد دفعها، مجمّعة لكل عميل (الأكثر تأخراً أولاً)
+function getOverdueSummary() {
+  const today = startOfDay(new Date());
+  const byCustomer = {};
+  for (const inv of cache.saleInvoices) {
+    const remaining = inv.total - inv.paidAmount;
+    if (remaining <= 0.0001) continue;
+    const due = invoiceDueDay(inv);
+    if (!due) continue;
+    const daysLate = Math.round((today - due) / 86400000);
+    if (daysLate < 1) continue; // يوم الاستحقاق نفسه لا يُعد تأخراً
+    const cust = cache.customers.find((c) => c.id === inv.customerId);
+    if (!cust) continue;
+    if (!byCustomer[cust.id]) {
+      byCustomer[cust.id] = {
+        customerId: cust.id,
+        customerName: cust.name,
+        phone: cust.phone || '',
+        invoices: [],
+        totalIqd: 0,
+        totalUsd: 0,
+        maxDaysLate: 0,
+      };
+    }
+    const row = byCustomer[cust.id];
+    const currency = inv.currency === 'USD' ? 'USD' : 'IQD';
+    row.invoices.push({
+      id: inv.id,
+      number: inv.number,
+      remaining,
+      currency,
+      dueDate: due.getFullYear() + '-' + String(due.getMonth() + 1).padStart(2, '0') + '-' + String(due.getDate()).padStart(2, '0'),
+      daysLate,
+    });
+    if (currency === 'USD') row.totalUsd += remaining; else row.totalIqd += remaining;
+    if (daysLate > row.maxDaysLate) row.maxDaysLate = daysLate;
+  }
+  return Object.values(byCustomer).sort((a, b) => b.maxDaysLate - a.maxDaysLate);
+}
+
 // ---------- السجل / التاريخ ----------
 function getHistory() {
   const events = [];
@@ -453,6 +519,8 @@ function restoreAll(data) {
     saleInvoices: Array.isArray(data && data.saleInvoices) ? data.saleInvoices : [],
     purchaseInvoices: Array.isArray(data && data.purchaseInvoices) ? data.purchaseInvoices : [],
     payments: Array.isArray(data && data.payments) ? data.payments : [],
+    // المستخدمون وكلمات السر لا تُستعاد من ملف النسخة الاحتياطية — تبقى كما هي على هذا الحاسوب
+    users: cache.users || [],
   };
   next.customers.forEach((c) => {
     if (c.openingBalance === undefined) c.openingBalance = 0;
@@ -467,6 +535,79 @@ function restoreAll(data) {
   cache = next;
   persist();
   return cache;
+}
+
+// ---------- المستخدمون وكلمات السر ----------
+// كلمة السر لا تُخزَّن أبداً كنص — فقط ناتج scrypt مع ملح عشوائي لكل مستخدم.
+const MIN_PASSWORD_LEN = 4;
+
+function hashPassword(password, saltHex) {
+  return crypto.scryptSync(String(password), Buffer.from(saltHex, 'hex'), 64).toString('hex');
+}
+function publicUser(u) {
+  return { id: u.id, username: u.username, role: u.role, createdAt: u.createdAt };
+}
+function normUsername(name) {
+  return String(name || '').trim();
+}
+function findUserByName(name) {
+  const n = normUsername(name).toLowerCase();
+  return (cache.users || []).find((u) => u.username.toLowerCase() === n) || null;
+}
+function countUsers() {
+  return (cache.users || []).length;
+}
+function listUsers() {
+  return (cache.users || []).map(publicUser);
+}
+function addUser({ username, password, role }) {
+  username = normUsername(username);
+  if (!username) return { ok: false, reason: 'username_required' };
+  if (!password || String(password).length < MIN_PASSWORD_LEN) return { ok: false, reason: 'password_short' };
+  if (findUserByName(username)) return { ok: false, reason: 'username_taken' };
+  if (!cache.users) cache.users = [];
+  const salt = crypto.randomBytes(16).toString('hex');
+  const user = {
+    id: uid('user'),
+    username,
+    role: role === 'admin' ? 'admin' : 'user',
+    salt,
+    hash: hashPassword(password, salt),
+    createdAt: nowIso(),
+  };
+  cache.users.push(user);
+  persist();
+  return { ok: true, user: publicUser(user) };
+}
+function verifyUser(username, password) {
+  const u = findUserByName(username);
+  // نُجري الحساب حتى لو المستخدم غير موجود لتقليل الفرق الزمني بين الحالتين
+  const salt = u ? u.salt : '00'.repeat(16);
+  const attempt = Buffer.from(hashPassword(password || '', salt), 'hex');
+  if (!u) return null;
+  const real = Buffer.from(u.hash, 'hex');
+  if (attempt.length !== real.length || !crypto.timingSafeEqual(attempt, real)) return null;
+  return publicUser(u);
+}
+function setUserPassword(id, newPassword) {
+  const u = (cache.users || []).find((x) => x.id === id);
+  if (!u) return { ok: false, reason: 'not_found' };
+  if (!newPassword || String(newPassword).length < MIN_PASSWORD_LEN) return { ok: false, reason: 'password_short' };
+  u.salt = crypto.randomBytes(16).toString('hex');
+  u.hash = hashPassword(newPassword, u.salt);
+  persist();
+  return { ok: true };
+}
+function deleteUser(id) {
+  const users = cache.users || [];
+  const u = users.find((x) => x.id === id);
+  if (!u) return { ok: false, reason: 'not_found' };
+  if (u.role === 'admin' && users.filter((x) => x.role === 'admin').length <= 1) {
+    return { ok: false, reason: 'last_admin' };
+  }
+  cache.users = users.filter((x) => x.id !== id);
+  persist();
+  return { ok: true };
 }
 
 // ---------- لوحة التحكم ----------
@@ -519,14 +660,23 @@ function clearAllData() {
     saleInvoiceCounter: 0,
     purchaseInvoiceCounter: 0,
   });
+  const preservedUsers = cache.users || [];
   cache = defaultData();
   cache.settings = preservedSettings;
+  cache.users = preservedUsers;
   persist();
   return cache;
 }
 
 module.exports = {
   init,
+  MIN_PASSWORD_LEN,
+  countUsers,
+  listUsers,
+  addUser,
+  verifyUser,
+  setUserPassword,
+  deleteUser,
   getSettings,
   updateSettings,
   listCustomers,
@@ -544,6 +694,7 @@ module.exports = {
   listPayments,
   settleOpeningBalance,
   getDuesSummary,
+  getOverdueSummary,
   getHistory,
   getDashboardSummary,
   restoreAll,

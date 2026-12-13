@@ -5,6 +5,7 @@ const license = require('./license');
 const nodemailer = require('nodemailer');
 
 let mainWindow = null;
+let currentUser = null; // المستخدم المسجّل دخوله حالياً (في الذاكرة فقط)
 let licenseWatchTimer = null;
 let backupEmailWatchTimer = null;
 
@@ -37,7 +38,9 @@ function loadAppropriateScreen() {
   if (!mainWindow) return;
   const status = currentLicenseStatus();
   if (status.ok) {
-    mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
+    // بعد التفعيل: لا يُفتح البرنامج إلا بعد تسجيل الدخول
+    if (currentUser) mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
+    else mainWindow.loadFile(path.join(__dirname, 'src', 'login.html'));
   } else {
     mainWindow.loadFile(path.join(__dirname, 'src', 'activation.html'));
   }
@@ -219,6 +222,81 @@ ipcMain.handle('system:openExternal', (e, url) => {
   return { ok: false };
 });
 
+// ---------------- حماية القنوات: لا تعمل إلا بعد تسجيل الدخول ----------------
+// عمليات خطيرة (تستبدل/تمسح كل البيانات) مقصورة على المدير فقط
+const ADMIN_ONLY_CHANNELS = new Set(['backup:restore', 'data:clearAll']);
+
+function secure(channel, handler, opts) {
+  ipcMain.handle(channel, (e, ...args) => {
+    if (!currentUser) throw new Error('not_authenticated');
+    const adminOnly = (opts && opts.adminOnly) || ADMIN_ONLY_CHANNELS.has(channel);
+    if (adminOnly && currentUser.role !== 'admin') throw new Error('forbidden');
+    return handler(e, ...args);
+  });
+}
+
+// ---------------- IPC: المستخدمون وتسجيل الدخول ----------------
+// حماية بسيطة من تخمين كلمة السر: بعد 5 محاولات فاشلة يُقفل الدخول 30 ثانية
+let failedLogins = 0;
+let lockedUntil = 0;
+
+ipcMain.handle('auth:getState', () => ({
+  hasUsers: db.countUsers() > 0,
+  // أسماء المستخدمين فقط (بدون أي بيانات أخرى) لعرضها في شاشة الدخول؛ لا تُرسل بعد تسجيل الدخول
+  usernames: currentUser ? [] : db.listUsers().map((u) => u.username),
+  user: currentUser,
+  minPasswordLen: db.MIN_PASSWORD_LEN,
+}));
+
+// إنشاء أول مستخدم (مدير) — مسموح فقط إذا لم يوجد أي مستخدم بعد
+ipcMain.handle('auth:setup', (e, { username, password }) => {
+  if (db.countUsers() > 0) return { ok: false, reason: 'already_setup' };
+  const res = db.addUser({ username, password, role: 'admin' });
+  if (!res.ok) return res;
+  currentUser = res.user;
+  return { ok: true, user: currentUser };
+});
+
+ipcMain.handle('auth:login', (e, { username, password }) => {
+  const now = Date.now();
+  if (now < lockedUntil) {
+    return { ok: false, reason: 'locked', secondsLeft: Math.ceil((lockedUntil - now) / 1000) };
+  }
+  const user = db.verifyUser(username, password);
+  if (!user) {
+    failedLogins += 1;
+    if (failedLogins >= 5) { lockedUntil = now + 30 * 1000; failedLogins = 0; }
+    return { ok: false, reason: 'invalid' };
+  }
+  failedLogins = 0;
+  currentUser = user;
+  return { ok: true, user };
+});
+
+ipcMain.handle('auth:enterApp', () => {
+  if (currentUser && currentLicenseStatus().ok) loadAppropriateScreen();
+  return { ok: !!currentUser };
+});
+
+ipcMain.handle('auth:logout', () => {
+  currentUser = null;
+  loadAppropriateScreen();
+  return { ok: true };
+});
+
+secure('users:list', () => db.listUsers(), { adminOnly: true });
+secure('users:add', (e, data) => db.addUser(data || {}), { adminOnly: true });
+secure('users:delete', (e, id) => {
+  if (currentUser && id === currentUser.id) return { ok: false, reason: 'self_delete' };
+  return db.deleteUser(id);
+}, { adminOnly: true });
+secure('users:resetPassword', (e, id, newPassword) => db.setUserPassword(id, newPassword), { adminOnly: true });
+// تغيير كلمة السر الخاصة بالمستخدم الحالي — يتطلب كلمة السر الحالية
+secure('users:changeOwnPassword', (e, currentPassword, newPassword) => {
+  if (!db.verifyUser(currentUser.username, currentPassword)) return { ok: false, reason: 'wrong_current' };
+  return db.setUserPassword(currentUser.id, newPassword);
+});
+
 // ---------------- IPC: نظام التفعيل (قفل على MAC + مدة، محلي بالكامل) ----------------
 ipcMain.handle('license:getStatus', () => currentLicenseStatus());
 
@@ -240,45 +318,47 @@ ipcMain.handle('license:enterApp', () => {
 });
 
 // لإلغاء التفعيل يدوياً على هذا الحاسوب (مثلاً قبل نقل الترخيص إلى جهاز آخر)
-ipcMain.handle('license:deactivate', () => {
+secure('license:deactivate', () => {
   license.deactivate(db);
+  currentUser = null;
   loadAppropriateScreen();
   return { ok: true };
-});
+}, { adminOnly: true });
 
 // ---------------- IPC: الإعدادات ----------------
-ipcMain.handle('settings:get', () => db.getSettings());
-ipcMain.handle('settings:update', (e, patch) => db.updateSettings(patch));
+secure('settings:get', () => db.getSettings());
+secure('settings:update', (e, patch) => db.updateSettings(patch));
 
 // ---------------- IPC: العملاء ----------------
-ipcMain.handle('customers:list', () => db.listCustomers());
-ipcMain.handle('customers:get', (e, id) => db.getCustomer(id));
-ipcMain.handle('customers:add', (e, data) => db.addCustomer(data));
-ipcMain.handle('customers:update', (e, id, patch) => db.updateCustomer(id, patch));
-ipcMain.handle('customers:delete', (e, id) => db.deleteCustomer(id));
+secure('customers:list', () => db.listCustomers());
+secure('customers:get', (e, id) => db.getCustomer(id));
+secure('customers:add', (e, data) => db.addCustomer(data));
+secure('customers:update', (e, id, patch) => db.updateCustomer(id, patch));
+secure('customers:delete', (e, id) => db.deleteCustomer(id));
 
 // ---------------- IPC: الفواتير ----------------
-ipcMain.handle('invoices:listSale', () => db.listSaleInvoices());
-ipcMain.handle('invoices:listPurchase', () => db.listPurchaseInvoices());
-ipcMain.handle('invoices:get', (e, type, id) => db.getInvoice(type === 'sale' ? 'saleInvoices' : 'purchaseInvoices', id));
-ipcMain.handle('invoices:add', (e, type, data) => db.addInvoice(type, data));
-ipcMain.handle('invoices:update', (e, type, id, data) => db.updateInvoice(type, id, data));
-ipcMain.handle('invoices:delete', (e, type, id) => db.deleteInvoice(type, id));
+secure('invoices:listSale', () => db.listSaleInvoices());
+secure('invoices:listPurchase', () => db.listPurchaseInvoices());
+secure('invoices:get', (e, type, id) => db.getInvoice(type === 'sale' ? 'saleInvoices' : 'purchaseInvoices', id));
+secure('invoices:add', (e, type, data) => db.addInvoice(type, data));
+secure('invoices:update', (e, type, id, data) => db.updateInvoice(type, id, data));
+secure('invoices:delete', (e, type, id) => db.deleteInvoice(type, id));
 
 // ---------------- IPC: الدفعات / المستحقات ----------------
-ipcMain.handle('payments:add', (e, data) => db.addPayment(data));
-ipcMain.handle('payments:list', () => db.listPayments());
-ipcMain.handle('payments:settleOpening', (e, customerId, currency, amount, date, notes, batchId) => db.settleOpeningBalance(customerId, currency, amount, date, notes, batchId));
-ipcMain.handle('dues:summary', () => db.getDuesSummary());
+secure('payments:add', (e, data) => db.addPayment(data));
+secure('payments:list', () => db.listPayments());
+secure('payments:settleOpening', (e, customerId, currency, amount, date, notes, batchId) => db.settleOpeningBalance(customerId, currency, amount, date, notes, batchId));
+secure('dues:summary', () => db.getDuesSummary());
+secure('dues:overdue', () => db.getOverdueSummary());
 
 // ---------------- IPC: السجل ولوحة التحكم ----------------
-ipcMain.handle('history:get', () => db.getHistory());
-ipcMain.handle('dashboard:summary', () => db.getDashboardSummary());
+secure('history:get', () => db.getHistory());
+secure('dashboard:summary', () => db.getDashboardSummary());
 
 // ---------------- IPC: الطباعة (نظام التشغيل) مع معاينة ----------------
 // الطباعة الفعلية تتم عبر نافذة الطباعة الأصلية لنظام التشغيل والتي توفر
 // معاينة وخيارات (الطابعة/عدد النسخ/الحجم) قبل التأكيد الفعلي للطباعة.
-ipcMain.handle('print:current', async (event, options) => {
+secure('print:current', async (event, options) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   return new Promise((resolve) => {
     win.webContents.print(
@@ -296,7 +376,7 @@ ipcMain.handle('print:current', async (event, options) => {
 });
 
 // ---------------- IPC: نسخة احتياطية / استعادة ----------------
-ipcMain.handle('backup:export', async () => {
+secure('backup:export', async () => {
   const result = await dialog.showSaveDialog(mainWindow, {
     title: 'حفظ نسخة احتياطية',
     defaultPath: 'نسخة-احتياطية-' + new Date().toISOString().slice(0, 10) + '.json',
@@ -308,7 +388,7 @@ ipcMain.handle('backup:export', async () => {
   return { ok: true, path: result.filePath };
 });
 
-ipcMain.handle('backup:import', async () => {
+secure('backup:import', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'اختيار ملف النسخة الاحتياطية',
     filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -341,7 +421,7 @@ ipcMain.handle('backup:import', async () => {
   return { ok: true, path: filePath, fileDate, data: parsed };
 });
 
-ipcMain.handle('backup:restore', async (event, data) => {
+secure('backup:restore', async (event, data) => {
   if (!data || typeof data !== 'object') return { ok: false, reason: 'invalid_format' };
   const restored = db.restoreAll(data);
   return { ok: true, settings: restored.settings };
@@ -349,24 +429,24 @@ ipcMain.handle('backup:restore', async (event, data) => {
 
 // مسح جميع البيانات (العملاء/الفواتير/التسديدات) — يُستدعى فقط بعد تأكيد المستخدم من الواجهة.
 // يأخذ نسخة أمان صريحة تلقائياً قبل المسح (انظر db.clearAllData) فلا داعي لأي نسخ إضافي هنا.
-ipcMain.handle('data:clearAll', async () => {
+secure('data:clearAll', async () => {
   const cleared = db.clearAllData();
   return { ok: true, settings: cleared.settings };
 });
 
 // ---------------- IPC: النسخ الاحتياطي التلقائي ----------------
-ipcMain.handle('backup:autoInfo', async () => {
+secure('backup:autoInfo', async () => {
   return { dir: db.getAutoBackupDir(), defaultDir: db.getDefaultAutoBackupDir() };
 });
 
-ipcMain.handle('backup:openAutoFolder', async () => {
+secure('backup:openAutoFolder', async () => {
   const dir = db.getAutoBackupDir();
   if (!dir) return { ok: false };
   const err = await shell.openPath(dir);
   return { ok: !err };
 });
 
-ipcMain.handle('backup:chooseAutoFolder', async () => {
+secure('backup:chooseAutoFolder', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'اختيار مكان حفظ النسخ الاحتياطية التلقائية',
     properties: ['openDirectory', 'createDirectory'],
@@ -377,13 +457,13 @@ ipcMain.handle('backup:chooseAutoFolder', async () => {
   return { ok: true, dir: chosenDir, settings };
 });
 
-ipcMain.handle('backup:clearAutoFolder', async () => {
+secure('backup:clearAutoFolder', async () => {
   const settings = db.updateSettings({ autoBackupCustomDir: '' });
   return { ok: true, dir: db.getAutoBackupDir(), settings };
 });
 
 // إرسال فوري (يدوي/تجريبي) عبر البريد باستخدام إعدادات SMTP المحفوظة حالياً — بدون انتظار الجدولة اليومية
-ipcMain.handle('backup:sendEmailNow', async () => {
+secure('backup:sendEmailNow', async () => {
   const result = await sendBackupEmailNow();
   if (result.ok) {
     const cfg = (db.getSettings() || {}).backupEmail || {};
@@ -393,7 +473,7 @@ ipcMain.handle('backup:sendEmailNow', async () => {
 });
 
 // رفع فوري (يدوي/تجريبي) عبر الرابط المحفوظ حالياً — بدون انتظار الجدولة اليومية
-ipcMain.handle('backup:uploadNow', async () => {
+secure('backup:uploadNow', async () => {
   const result = await uploadBackupNow();
   if (result.ok) {
     const cfg = (db.getSettings() || {}).backupUpload || {};
@@ -435,7 +515,7 @@ function sanitizeFileName(name) {
     .trim() || 'مستند';
 }
 
-ipcMain.handle('print:exportPdf', async (event, { html, defaultName } = {}) => {
+secure('print:exportPdf', async (event, { html, defaultName } = {}) => {
   const result = await dialog.showSaveDialog(mainWindow, {
     title: 'حفظ كملف PDF',
     defaultPath: sanitizeFileName(defaultName) + '.pdf',

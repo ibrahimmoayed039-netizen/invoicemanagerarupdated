@@ -4,6 +4,20 @@ contextBridge.exposeInMainWorld('api', {
   system: {
     openExternal: (url) => ipcRenderer.invoke('system:openExternal', url),
   },
+  auth: {
+    getState: () => ipcRenderer.invoke('auth:getState'),
+    setup: (username, password) => ipcRenderer.invoke('auth:setup', { username, password }),
+    login: (username, password) => ipcRenderer.invoke('auth:login', { username, password }),
+    enterApp: () => ipcRenderer.invoke('auth:enterApp'),
+    logout: () => ipcRenderer.invoke('auth:logout'),
+  },
+  users: {
+    list: () => ipcRenderer.invoke('users:list'),
+    add: (data) => ipcRenderer.invoke('users:add', data),
+    delete: (id) => ipcRenderer.invoke('users:delete', id),
+    resetPassword: (id, newPassword) => ipcRenderer.invoke('users:resetPassword', id, newPassword),
+    changeOwnPassword: (currentPassword, newPassword) => ipcRenderer.invoke('users:changeOwnPassword', currentPassword, newPassword),
+  },
   license: {
     getStatus: () => ipcRenderer.invoke('license:getStatus'),
     activate: (key) => ipcRenderer.invoke('license:activate', key),
@@ -36,6 +50,7 @@ contextBridge.exposeInMainWorld('api', {
   },
   dues: {
     summary: () => ipcRenderer.invoke('dues:summary'),
+    overdue: () => ipcRenderer.invoke('dues:overdue'),
   },
   history: {
     get: () => ipcRenderer.invoke('history:get'),

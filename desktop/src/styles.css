@@ -554,3 +554,15 @@ tfoot td {
   .stat-grid { grid-template-columns: repeat(2, 1fr); }
   .form-grid { grid-template-columns: 1fr; }
 }
+
+/* مستخدم الجلسة الحالية وزر تسجيل الخروج */
+.sidebar-user { font-weight: 700; margin-bottom: 6px; }
+.sidebar-logout { width: 100%; }
+.sidebar-logout { color: #fff; border-color: rgba(255,255,255,0.35); background: transparent; text-align: center; justify-content: center; }
+.sidebar-logout:hover { background: rgba(255,255,255,0.12); }
+.activation-submit { text-align: center; justify-content: center; }
+
+/* شارة عدد المتأخرين */
+.nav-item { position: relative; }
+.nav-badge { margin-inline-start: auto; background: #C0392B; color: #fff; font-size: 11px; font-weight: 700; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; display: inline-flex; align-items: center; justify-content: center; }
+.overdue-title { color: #C0392B; }

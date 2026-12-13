@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:;" />
+<title>تسجيل الدخول</title>
+<link rel="stylesheet" href="styles.css" />
+<link rel="stylesheet" href="activation.css" />
+</head>
+<body class="activation-body">
+
+  <div class="activation-wrap">
+    <div class="activation-card">
+      <div class="about-app-mark" style="margin:0 auto 14px auto">ف</div>
+      <div class="about-app-name" id="loginTitle" style="text-align:center">تسجيل الدخول</div>
+      <div class="about-app-desc" id="loginSubtitle" style="text-align:center">اختر المستخدم وأدخل كلمة السر</div>
+
+      <div id="loginStatusMsg" class="activation-status hidden" style="margin-top:14px"></div>
+
+      <div class="section-title">اسم المستخدم</div>
+      <input id="loginUsername" class="input" type="text" autocomplete="username" spellcheck="false" style="width:100%" />
+      <select id="loginUserSelect" class="input hidden" style="width:100%"></select>
+
+      <div class="section-title">كلمة السر</div>
+      <input id="loginPassword" class="input" type="password" autocomplete="current-password" style="width:100%" />
+
+      <div id="loginConfirmWrap" class="hidden">
+        <div class="section-title">تأكيد كلمة السر</div>
+        <input id="loginPassword2" class="input" type="password" autocomplete="new-password" style="width:100%" />
+      </div>
+
+      <button id="loginSubmitBtn" class="btn btn-primary activation-submit" type="button">دخول</button>
+    </div>
+  </div>
+
+  <script src="login.js"></script>
+</body>
+</html>
