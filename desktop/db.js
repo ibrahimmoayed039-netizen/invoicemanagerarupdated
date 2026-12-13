@@ -315,6 +315,17 @@ function addPayment(data) {
   const amount = Math.min(Number(data.amount) || 0, remaining);
   if (amount <= 0) return { ok: false, reason: 'invalid_amount' };
   inv.paidAmount += amount;
+  // تسديد جزئي لفاتورة بيع: تبدأ مهلة دفع جديدة من تاريخ الدفعة، فيختفي العميل من قائمة المتأخرين
+  // ويعود للظهور فقط إذا انتهت المهلة الجديدة دون تسديد. التسديد الكلي لا يحتاج لذلك (الفاتورة تُغلق).
+  if (data.invoiceType === 'sale' && inv.total - inv.paidAmount > 0.0001) {
+    const term = Number(cache.settings.paymentTermDays) || 0;
+    if (term > 0) {
+      const base = new Date(data.date || nowIso());
+      const from = isNaN(base.getTime()) ? new Date() : base;
+      const nd = new Date(from.getFullYear(), from.getMonth(), from.getDate() + term);
+      inv.dueDate = nd.getFullYear() + '-' + String(nd.getMonth() + 1).padStart(2, '0') + '-' + String(nd.getDate()).padStart(2, '0');
+    }
+  }
   const payment = {
     id: uid('pay'),
     invoiceId: inv.id,
