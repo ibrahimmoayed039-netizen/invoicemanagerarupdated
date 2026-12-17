@@ -30,7 +30,7 @@ function currentLicenseStatus() {
     reason: status.reason || null,
     permanent: !!status.permanent,
     expiryDate: status.expiryDate ? status.expiryDate.toISOString() : null,
-    deviceId: license.getDeviceId(),
+    deviceId: license.getDeviceId(db),
   };
 }
 

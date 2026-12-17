@@ -65,15 +65,49 @@ function pickMac() {
   return candidates[0].mac.toUpperCase();
 }
 
-function machineHash5() {
-  const mac = pickMac() || 'NO-MAC-FOUND';
+function hashOfMac(mac) {
   const full = crypto.createHash('sha256').update('InvoiceManagerAR|' + mac).digest();
   return full.subarray(0, 5); // 40 بت — تكفي هذه الفئة من الاستخدام
 }
 
+function machineHash5() {
+  return hashOfMac(pickMac() || 'NO-MAC-FOUND');
+}
+
+// كل عناوين MAC المتاحة الآن (ويندوز يخفي بطاقة الواي فاي/الشبكة عند فصل الإنترنت،
+// فيتغيّر "أول MAC" ويظهر خطأ device_mismatch). لذلك نقبل أي MAC موجود حالياً.
+function allMacHashes() {
+  const ifaces = os.networkInterfaces();
+  const out = [];
+  for (const name of Object.keys(ifaces)) {
+    for (const iface of ifaces[name]) {
+      if (!iface.mac || iface.mac === '00:00:00:00:00:00') continue;
+      out.push(hashOfMac(iface.mac.toUpperCase()));
+    }
+  }
+  return out;
+}
+
+// ربط محلي: عند نجاح التفعيل نحفظ بصمة الجهاز، فيستمر العمل بدون إنترنت
+function bindTag(hash5) {
+  return crypto.createHmac('sha256', SECRET)
+    .update(Buffer.concat([hash5, Buffer.from('|' + os.hostname() + '|' + os.platform())]))
+    .digest('hex').slice(0, 16);
+}
+function getBound(db) {
+  try {
+    const st = db && db.getSettings && db.getSettings();
+    if (!st || !st.licenseBoundHash || !st.licenseBoundTag) return null;
+    const h = Buffer.from(String(st.licenseBoundHash), 'hex');
+    if (h.length !== 5) return null;
+    return bindTag(h) === st.licenseBoundTag ? h : null;
+  } catch (e) { return null; }
+}
+
 // رمز الجهاز الذي يُعرض للمستخدم ويرسله للمطوّر لتوليد مفتاح خاص بحاسوبه
-function getDeviceId() {
-  return formatGroups(base32Encode(machineHash5()), 4); // مثال: AB3F-9KXQ
+function getDeviceId(db) {
+  const bound = getBound(db);
+  return formatGroups(base32Encode(bound || machineHash5()), 4); // مثال: AB3F-9KXQ
 }
 
 function sign(hash5, expiryUint32) {
@@ -84,7 +118,8 @@ function sign(hash5, expiryUint32) {
 }
 
 // يفكّك مفتاح التفعيل ويتحقق من: التوقيع، تطابق الجهاز، وتاريخ الانتهاء
-function verifyKey(rawKey) {
+function verifyKey(rawKey, db) {
+  let result_hash = null;
   const cleaned = String(rawKey || '').replace(/[^A-Za-z2-7]/g, '');
   if (cleaned.length !== 24) return { ok: false, reason: 'format' };
   const bytes = base32Decode(cleaned);
@@ -99,34 +134,42 @@ function verifyKey(rawKey) {
     return { ok: false, reason: 'invalid' };
   }
 
-  const myHash5 = machineHash5();
-  if (!keyHash5.equals(myHash5)) return { ok: false, reason: 'device_mismatch' };
+  const bound = getBound(db);
+  const matches = (bound && keyHash5.equals(bound)) ||
+    allMacHashes().some((h) => keyHash5.equals(h));
+  if (!matches) return { ok: false, reason: 'device_mismatch' };
+  result_hash = keyHash5;
 
   if (expiry !== PERMANENT) {
     const expiryDate = new Date(expiry * 1000);
     if (expiryDate.getTime() < Date.now()) return { ok: false, reason: 'expired', expiryDate };
-    return { ok: true, permanent: false, expiryDate };
+    return { ok: true, permanent: false, expiryDate, hash: result_hash };
   }
-  return { ok: true, permanent: true, expiryDate: null };
+  return { ok: true, permanent: true, expiryDate: null, hash: result_hash };
 }
 
 function checkStoredLicense(db) {
   const settings = db.getSettings();
   const key = settings && settings.licenseKey;
   if (!key) return { ok: false, reason: 'missing' };
-  return verifyKey(key);
+  return verifyKey(key, db);
 }
 
 function activate(db, rawKey) {
-  const result = verifyKey(rawKey);
+  const result = verifyKey(rawKey, db);
   if (result.ok) {
-    db.updateSettings({ licenseKey: String(rawKey || '').trim().toUpperCase() });
+    db.updateSettings({
+      licenseKey: String(rawKey || '').trim().toUpperCase(),
+      licenseBoundHash: result.hash.toString('hex'),
+      licenseBoundTag: bindTag(result.hash),
+    });
   }
+  if (result.hash) delete result.hash;
   return result;
 }
 
 function deactivate(db) {
-  db.updateSettings({ licenseKey: '' });
+  db.updateSettings({ licenseKey: '', licenseBoundHash: '', licenseBoundTag: '' });
   return { ok: true };
 }
 

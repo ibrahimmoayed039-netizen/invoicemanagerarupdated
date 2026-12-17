@@ -679,7 +679,7 @@ function buildCustomerLedger(customer, sales, payments, currency) {
   });
   const salesInCur = sales.filter((i) => (i.currency === 'USD' ? 'USD' : 'IQD') === cur);
   salesInCur.forEach((i) => {
-    events.push({ date: i.date, label: 'فاتورة بيع ' + i.number, amount: i.total, kind: 'invoice' });
+    events.push({ date: i.date, label: 'فاتورة بيع ' + i.number, amount: i.total, kind: 'invoice', notes: i.notes });
     // أي مبلغ دُفع عند إنشاء/تعديل الفاتورة مباشرة (paidAmount) دون المرور بعملية "تسديد" منفصلة
     const paidViaPayments = payments
       .filter((p) => p.invoiceType === 'sale' && p.invoiceId === i.id)
@@ -706,7 +706,7 @@ function buildCustomerLedger(customer, sales, payments, currency) {
   let running = 0;
   return events.map((e) => {
     running += e.amount;
-    return { date: e.date, label: e.label, amount: e.amount, kind: e.kind, balance: running };
+    return { date: e.date, label: e.label, amount: e.amount, kind: e.kind, notes: e.notes, balance: running };
   });
 }
 
@@ -733,7 +733,7 @@ function customerLedgerTable(events, currency) {
     tbody.appendChild(el('tr', { class: badge.row }, [
       el('td', {}, [formatDate(e.date, true)]),
       el('td', {}, [el('span', { class: 'badge ' + badge.cls }, [badge.label])]),
-      el('td', {}, [e.label]),
+      el('td', {}, [e.label, noteMark(e.notes)].filter(Boolean)),
       el('td', { class: 'num' }, [debit > 0.001 ? el('span', { class: 'amt-us' }, [formatMoney(debit, currency)]) : '—']),
       el('td', { class: 'num' }, [credit > 0.001 ? el('span', { class: 'amt-them' }, [formatMoney(credit, currency)]) : '—']),
       el('td', { class: 'num' }, [Math.abs(e.balance) > 0.001 ? el('span', { class: e.balance >= 0 ? 'amt-us' : 'amt-them' }, [formatMoney(Math.abs(e.balance), currency)]) : formatMoney(0, currency)]),
@@ -772,6 +772,22 @@ function paymentsHistoryTable(list) {
   table.appendChild(tbody);
   wrap.appendChild(table);
   return wrap;
+}
+
+// علامة تدل على وجود ملاحظة، والضغط عليها يُظهر نصها أو يخفيه (null إن لم توجد ملاحظة)
+function noteMark(notes) {
+  const text = (notes || '').trim();
+  if (!text) return null;
+  const body = el('div', { class: 'note-text hidden' }, [text]);
+  const btn = el('button', {
+    type: 'button',
+    class: 'note-btn',
+    onclick: (e) => {
+      e.stopPropagation(); // حتى لا يفتح الضغط الفاتورة أو العميل في نتائج البحث
+      body.classList.toggle('hidden');
+    },
+  }, ['📝 تم عمل ملاحظة']);
+  return el('div', { class: 'note-mark' }, [btn, body]);
 }
 
 function miniInvoiceTable(list, type, onPaid) {
@@ -879,7 +895,7 @@ async function renderInvoices(area, type) {
       if (s !== 'paid') actions.push(['تسديد', () => openPaymentForm(type, inv)]);
       actions.push(['حذف', () => deleteInvoiceRow(type, inv.id)]);
       tbody.appendChild(el('tr', { class: 'row-status-' + s }, [
-        el('td', {}, [inv.number]),
+        el('td', {}, [inv.number, noteMark(inv.notes)].filter(Boolean)),
         el('td', {}, [customerName(inv.customerId)]),
         el('td', {}, [formatDate(inv.date, true)]),
         el('td', {}, [cur === 'USD' ? el('span', { class: 'badge-usd' }, [' $']) : '—']),
@@ -2072,17 +2088,26 @@ async function runGlobalSearch(query) {
   const matchedSales = matchInvoices(sales);
   const matchedPurchases = matchInvoices(purchases);
 
-  renderGlobalSearchResults(matchedCustomers, matchedSales, matchedPurchases, custById);
+  renderGlobalSearchResults(matchedCustomers, matchedSales, matchedPurchases, custById, sales.concat(purchases));
 }
 
-function gsResultRow(title, sub, onclick) {
+// أرقام فواتير العميل التي عليها ملاحظة
+function notedInvoicesText(customerId, invoices) {
+  return invoices
+    .filter((i) => i.customerId === customerId && (i.notes || '').trim())
+    .map((i) => i.number + ': ' + i.notes.trim())
+    .join('\n');
+}
+
+function gsResultRow(title, sub, onclick, notes) {
   return el('div', { class: 'gsr-item', onclick }, [
     el('span', { class: 'gsr-title' }, [title]),
     el('span', { class: 'gsr-sub' }, [sub || '']),
-  ]);
+    noteMark(notes),
+  ].filter(Boolean));
 }
 
-function renderGlobalSearchResults(customers, sales, purchases, custById) {
+function renderGlobalSearchResults(customers, sales, purchases, custById, allInvoices) {
   globalSearchResultsEl.innerHTML = '';
   const total = customers.length + sales.length + purchases.length;
   if (total === 0) {
@@ -2093,21 +2118,21 @@ function renderGlobalSearchResults(customers, sales, purchases, custById) {
   if (customers.length) {
     globalSearchResultsEl.appendChild(el('div', { class: 'gsr-group-title' }, ['العملاء']));
     customers.forEach((c) => {
-      globalSearchResultsEl.appendChild(gsResultRow(c.name, c.phone || '', () => selectCustomerResult(c.id)));
+      globalSearchResultsEl.appendChild(gsResultRow(c.name, c.phone || '', () => selectCustomerResult(c.id), notedInvoicesText(c.id, allInvoices)));
     });
   }
   if (sales.length) {
     globalSearchResultsEl.appendChild(el('div', { class: 'gsr-group-title' }, ['فواتير البيع']));
     sales.forEach((inv) => {
       const cust = custById[inv.customerId];
-      globalSearchResultsEl.appendChild(gsResultRow(inv.number, (cust ? cust.name + ' — ' : '') + formatMoney(inv.total), () => selectInvoiceResult('sale', inv)));
+      globalSearchResultsEl.appendChild(gsResultRow(inv.number, (cust ? cust.name + ' — ' : '') + formatMoney(inv.total), () => selectInvoiceResult('sale', inv), inv.notes));
     });
   }
   if (purchases.length) {
     globalSearchResultsEl.appendChild(el('div', { class: 'gsr-group-title' }, ['فواتير الشراء']));
     purchases.forEach((inv) => {
       const cust = custById[inv.customerId];
-      globalSearchResultsEl.appendChild(gsResultRow(inv.number, (cust ? cust.name + ' — ' : '') + formatMoney(inv.total), () => selectInvoiceResult('purchase', inv)));
+      globalSearchResultsEl.appendChild(gsResultRow(inv.number, (cust ? cust.name + ' — ' : '') + formatMoney(inv.total), () => selectInvoiceResult('purchase', inv), inv.notes));
     });
   }
   globalSearchResultsEl.classList.remove('hidden');
