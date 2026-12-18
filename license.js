@@ -9,6 +9,8 @@
 
 const os = require('os');
 const crypto = require('crypto');
+const fs = require('fs');
+const { execSync } = require('child_process');
 
 const SECRET = 'K7pXz2Qf9Wm4Rt6Yb1Ln8Vd3Hs5Gc0Ap-InvoiceManagerAR';
 const PERMANENT = 0xffffffff; // قيمة خاصة تعني "تفعيل دائم بدون تاريخ انتهاء"
@@ -70,8 +72,44 @@ function hashOfMac(mac) {
   return full.subarray(0, 5); // 40 بت — تكفي هذه الفئة من الاستخدام
 }
 
+// معرّف الجهاز الثابت من النظام (لا يتأثر بالإنترنت ولا ببطاقات الشبكة)
+let _guidCache;
+function getMachineGuid() {
+  if (_guidCache !== undefined) return _guidCache;
+  let g = null;
+  try {
+    if (process.platform === 'win32') {
+      const out = execSync('reg query "HKLM\\SOFTWARE\\Microsoft\\Cryptography" /v MachineGuid',
+        { encoding: 'utf8', timeout: 4000, windowsHide: true });
+      const m = out.match(/MachineGuid\s+REG_SZ\s+([^\s]+)/i);
+      if (m) g = m[1];
+    } else if (process.platform === 'darwin') {
+      const out = execSync('ioreg -rd1 -c IOPlatformExpertDevice', { encoding: 'utf8', timeout: 4000 });
+      const m = out.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/);
+      if (m) g = m[1];
+    } else {
+      for (const f of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+        if (fs.existsSync(f)) { g = fs.readFileSync(f, 'utf8').trim(); break; }
+      }
+    }
+  } catch (e) { g = null; }
+  _guidCache = g ? String(g).toUpperCase() : null;
+  return _guidCache;
+}
+
+function guidHash() {
+  const g = getMachineGuid();
+  if (!g) return null;
+  const full = crypto.createHash('sha256').update('InvoiceManagerAR|GUID|' + g).digest();
+  return full.subarray(0, 5);
+}
+
 function machineHash5() {
-  return hashOfMac(pickMac() || 'NO-MAC-FOUND');
+  const g = guidHash();
+  if (g) return g;
+  const mac = pickMac();
+  if (mac) return hashOfMac(mac);
+  return hashOfMac('NO-MAC-FOUND');
 }
 
 // كل عناوين MAC المتاحة الآن (ويندوز يخفي بطاقة الواي فاي/الشبكة عند فصل الإنترنت،
@@ -135,7 +173,9 @@ function verifyKey(rawKey, db) {
   }
 
   const bound = getBound(db);
+  const gh = guidHash();
   const matches = (bound && keyHash5.equals(bound)) ||
+    (gh && keyHash5.equals(gh)) ||
     allMacHashes().some((h) => keyHash5.equals(h));
   if (!matches) return { ok: false, reason: 'device_mismatch' };
   result_hash = keyHash5;
@@ -152,7 +192,15 @@ function checkStoredLicense(db) {
   const settings = db.getSettings();
   const key = settings && settings.licenseKey;
   if (!key) return { ok: false, reason: 'missing' };
-  return verifyKey(key, db);
+  const r = verifyKey(key, db);
+  // ترقية الأجهزة المفعّلة سابقاً: نحفظ البصمة عند أول تحقق ناجح ليعمل بدون إنترنت
+  if (r.ok && r.hash && !getBound(db)) {
+    try {
+      db.updateSettings({ licenseBoundHash: r.hash.toString('hex'), licenseBoundTag: bindTag(r.hash) });
+    } catch (e) {}
+  }
+  if (r.hash) delete r.hash;
+  return r;
 }
 
 function activate(db, rawKey) {
