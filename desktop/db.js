@@ -315,6 +315,7 @@ function addPayment(data) {
   const amount = Math.min(Number(data.amount) || 0, remaining);
   if (amount <= 0) return { ok: false, reason: 'invalid_amount' };
   inv.paidAmount += amount;
+  if (isDust(inv.total - inv.paidAmount, inv.currency)) inv.paidAmount = inv.total;
   const payment = {
     id: uid('pay'),
     invoiceId: inv.id,
@@ -365,6 +366,11 @@ function settleOpeningBalance(customerId, currency, amount, date, notes, batchId
   return { ok: true, payment, customer: c };
 }
 
+// أي متبقٍ أصغر من أصغر وحدة معروضة (أقل من 1 دينار / 0.01 دولار) يُعد مسدداً،
+// حتى لا يبقى العميل في قوائم المستحقات/المتأخرين بسبب كسور عشرية غير ظاهرة
+function dustFor(currency) { return currency === 'USD' ? 0.01 : 1; }
+function isDust(amount, currency) { return Math.abs(Number(amount) || 0) < dustFor(currency); }
+
 // ---------- المستحقات ----------
 // كل عميل له حسابان مستقلان تماماً: بالدينار (theyOweUs/weOweThem) وبالدولار (theyOweUsUsd/weOweThemUsd)
 function getDuesSummary() {
@@ -397,6 +403,12 @@ function getDuesSummary() {
       else byCustomer[inv.customerId].weOweThem += remaining;
     }
   }
+  for (const c of Object.values(byCustomer)) {
+    if (isDust(c.theyOweUs, 'IQD')) c.theyOweUs = 0;
+    if (isDust(c.weOweThem, 'IQD')) c.weOweThem = 0;
+    if (isDust(c.theyOweUsUsd, 'USD')) c.theyOweUsUsd = 0;
+    if (isDust(c.weOweThemUsd, 'USD')) c.weOweThemUsd = 0;
+  }
   return Object.values(byCustomer).filter(
     (c) => c.theyOweUs > 0.0001 || c.weOweThem > 0.0001 || c.theyOweUsUsd > 0.0001 || c.weOweThemUsd > 0.0001
   );
@@ -426,9 +438,23 @@ function getOverdueSummary() {
   const byCustomer = {};
   for (const inv of cache.saleInvoices) {
     const remaining = inv.total - inv.paidAmount;
-    if (remaining <= 0.0001) continue;
-    const due = invoiceDueDay(inv);
+    if (isDust(remaining, inv.currency)) continue;
+    let due = invoiceDueDay(inv);
     if (!due) continue;
+    // عند تسديد العميل أي دفعة (على فاتورة بيع أو على الرصيد السابق) تبدأ أيام التأخير من جديد:
+    // الموعد الجديد = تاريخ آخر دفعة + مهلة الدفع الافتراضية (من الإعدادات)
+    let lastPay = null;
+    for (const p of cache.payments) {
+      if (p.customerId !== inv.customerId) continue;
+      if (p.invoiceType !== 'sale' && p.invoiceType !== 'opening') continue;
+      const pd = new Date(p.date);
+      if (!isNaN(pd.getTime()) && (!lastPay || pd > lastPay)) lastPay = pd;
+    }
+    const term = Number(cache.settings.paymentTermDays) || 0;
+    if (lastPay && term > 0) {
+      const resetDue = new Date(lastPay.getFullYear(), lastPay.getMonth(), lastPay.getDate() + term);
+      if (resetDue > due) due = resetDue;
+    }
     const daysLate = Math.round((today - due) / 86400000);
     if (daysLate < 1) continue; // يوم الاستحقاق نفسه لا يُعد تأخراً
     const cust = cache.customers.find((c) => c.id === inv.customerId);

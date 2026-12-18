@@ -2168,5 +2168,15 @@ async function selectInvoiceResult(type, invoice) {
   qs('#brandCompanyName').textContent = STATE.settings.companyName || 'دفتر الفواتير';
   applyBrandLogo();
   await navigate('dashboard');
-  try { showOverdueStartupReminder(await refreshOverdueBadge()); } catch (e) { console.error(e); }
+  try {
+    const overdueList = await refreshOverdueBadge();
+    // نافذة التذكير مرة واحدة في اليوم فقط (الشارة على زر التسديد تبقى ظاهرة دائماً)
+    const today = new Date().toISOString().slice(0, 10);
+    let shown = null;
+    try { shown = localStorage.getItem('overdueReminderDay'); } catch (_) {}
+    if (shown !== today) {
+      showOverdueStartupReminder(overdueList);
+      try { if (overdueList.length) localStorage.setItem('overdueReminderDay', today); } catch (_) {}
+    }
+  } catch (e) { console.error(e); }
 })();
